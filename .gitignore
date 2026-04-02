@@ -1,0 +1,31 @@
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Editor / environment
+.DS_Store
+.env
+.venv/
+venv/
+
+# Large datasets and generated artifacts
+data/
+**/data/
+**/outputs/
+**/logs/
+**/logs_*/
+**/cache/
+
+# Model weights and serialized artifacts
+**/*.pth
+**/*.pt
+**/*.bin
+**/*.ckpt
+**/*.npz
+**/*.pkl
+**/*.joblib
+
+# Local runtime products
+nohup*.out
+*.log

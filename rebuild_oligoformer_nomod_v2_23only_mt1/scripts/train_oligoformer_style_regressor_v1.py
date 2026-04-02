@@ -1,0 +1,1366 @@
+#!/usr/bin/env python
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import pickle
+import random
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Iterable, List, Sequence
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+from sklearn.model_selection import GroupKFold
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+
+
+DATASET_STEM = "siRNA_Open_Dataset_for_Drug_Discovery_1.0.clean"
+GROUP_COL = "gene_target_ncbi_id"
+TARGET_COL = "mRNA_remaining_pct"
+ID_COL = "id"
+PAD_TOKEN = "<PAD>"
+UNK_TOKEN = "<UNK>"
+RNA_TOKEN_TO_ID = {PAD_TOKEN: 0, "A": 1, "C": 2, "G": 3, "U": 4, "X": 5}
+DNA_COMPLEMENT = str.maketrans("ACGTX", "TGCAX")
+
+CAT_COLS = [
+    "cell_line_donor",
+    "animal_model",
+    "Transfection_method",
+    "gene_target_species",
+    "concentration_unit",
+]
+
+MOD_COUNT_TOKENS = [
+    "Uf",
+    "Af",
+    "Cf",
+    "Gf",
+    "L96",
+    "VP",
+    "dT",
+    "dA",
+    "dG",
+    "dC",
+    "(Uhd)",
+    "(Ahd)",
+    "(Chd)",
+    "(Ghd)",
+    "(U2p)",
+    "(A2p)",
+    "(C2p)",
+    "(G2p)",
+    "(Agn)",
+    "(Tgn)",
+    "(Cgn)",
+    "(Ggn)",
+]
+
+DELTA_G = {
+    "AA": -0.93,
+    "UU": -0.93,
+    "AU": -1.10,
+    "UA": -1.33,
+    "CU": -2.08,
+    "AG": -2.08,
+    "CA": -2.11,
+    "UG": -2.11,
+    "GU": -2.24,
+    "AC": -2.24,
+    "GA": -2.35,
+    "UC": -2.35,
+    "CG": -2.36,
+    "GG": -3.26,
+    "CC": -3.26,
+    "GC": -3.42,
+    "init": 4.09,
+    "endAU": 0.45,
+    "sym": 0.43,
+}
+DELTA_H = {
+    "AA": -6.82,
+    "UU": -6.82,
+    "AU": -9.38,
+    "UA": -7.69,
+    "CU": -10.48,
+    "AG": -10.48,
+    "CA": -10.44,
+    "UG": -10.44,
+    "GU": -11.40,
+    "AC": -11.40,
+    "GA": -12.44,
+    "UC": -12.44,
+    "CG": -10.64,
+    "GG": -13.39,
+    "CC": -13.39,
+    "GC": -14.88,
+    "init": 3.61,
+    "endAU": 3.72,
+    "sym": 0.0,
+}
+DINUC_STABILITY = {
+    "AA": -0.9,
+    "AU": -1.1,
+    "UA": -1.3,
+    "CA": -1.8,
+    "AC": -1.8,
+    "CU": -2.1,
+    "UC": -2.1,
+    "GA": -2.0,
+    "AG": -2.0,
+    "GU": -1.3,
+    "UG": -1.3,
+    "CG": -2.4,
+    "GC": -3.4,
+    "GG": -2.5,
+    "CC": -2.5,
+    "UU": -0.9,
+}
+
+
+@dataclass
+class RawBatch:
+    frame: pd.DataFrame
+    numeric: pd.DataFrame
+    categoricals: pd.DataFrame
+    ids: np.ndarray
+    y: np.ndarray
+    groups: np.ndarray
+    sense_seqs: List[str]
+    antisense_seqs: List[str]
+    target_windows: List[str]
+    guide_seqs: List[str]
+    mod_sense_tokens: List[List[str]]
+    mod_antisense_tokens: List[List[str]]
+
+
+@dataclass
+class ProcessedBatch:
+    ids: np.ndarray
+    y: np.ndarray
+    groups: np.ndarray
+    sense_ids: np.ndarray
+    antisense_ids: np.ndarray
+    target_ids: np.ndarray
+    guide_ids: np.ndarray
+    mod_sense_ids: np.ndarray
+    mod_antisense_ids: np.ndarray
+    guide_fm: np.ndarray
+    target_fm: np.ndarray
+    numeric: np.ndarray
+
+
+class FoldPreprocessor:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.numeric_cols: List[str] = []
+        self.scaler = StandardScaler()
+        self.cat_encoder = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+        self.mod_vocab: Dict[str, int] = {PAD_TOKEN: 0, UNK_TOKEN: 1}
+
+    def fit(self, raw: RawBatch) -> "FoldPreprocessor":
+        self.numeric_cols = list(raw.numeric.columns)
+        self.scaler.fit(raw.numeric[self.numeric_cols].to_numpy(dtype=np.float32))
+        self.cat_encoder.fit(raw.categoricals.fillna("__NA__"))
+
+        counts: Dict[str, int] = {}
+        for tokens in raw.mod_sense_tokens + raw.mod_antisense_tokens:
+            for tok in tokens:
+                counts[tok] = counts.get(tok, 0) + 1
+        for tok, cnt in sorted(counts.items(), key=lambda x: (-x[1], x[0])):
+            if cnt >= self.args.mod_min_freq and tok not in self.mod_vocab:
+                self.mod_vocab[tok] = len(self.mod_vocab)
+        return self
+
+    def transform(self, raw: RawBatch, guide_fm: np.ndarray, target_fm: np.ndarray) -> ProcessedBatch:
+        numeric = self.scaler.transform(raw.numeric[self.numeric_cols].to_numpy(dtype=np.float32)).astype(
+            np.float32, copy=False
+        )
+        cats = self.cat_encoder.transform(raw.categoricals.fillna("__NA__")).astype(np.float32, copy=False)
+        dense = np.concatenate([numeric, cats], axis=1).astype(np.float32, copy=False)
+        return ProcessedBatch(
+            ids=raw.ids,
+            y=raw.y,
+            groups=raw.groups,
+            sense_ids=np.stack([encode_rna(seq, self.args.sense_len) for seq in raw.sense_seqs], axis=0),
+            antisense_ids=np.stack([encode_rna(seq, self.args.antisense_len) for seq in raw.antisense_seqs], axis=0),
+            target_ids=np.stack([encode_rna(seq, self.args.target_len) for seq in raw.target_windows], axis=0),
+            guide_ids=np.stack([encode_rna(seq, self.args.guide_len) for seq in raw.guide_seqs], axis=0),
+            mod_sense_ids=np.stack(
+                [encode_mod_tokens(tokens, self.mod_vocab, self.args.mod_sense_len) for tokens in raw.mod_sense_tokens],
+                axis=0,
+            ),
+            mod_antisense_ids=np.stack(
+                [encode_mod_tokens(tokens, self.mod_vocab, self.args.mod_antisense_len) for tokens in raw.mod_antisense_tokens],
+                axis=0,
+            ),
+            guide_fm=guide_fm.astype(np.float32, copy=False),
+            target_fm=target_fm.astype(np.float32, copy=False),
+            numeric=dense,
+        )
+
+
+class AttentionPool(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.score = nn.Linear(dim, 1)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        logits = self.score(x).squeeze(-1)
+        if mask is not None:
+            mask = mask.bool()
+            all_masked = mask.all(dim=1)
+            if all_masked.any():
+                mask = mask.clone()
+                mask[all_masked, 0] = False
+            logits = logits.masked_fill(mask, -1e4)
+        weights = torch.softmax(logits, dim=-1)
+        return torch.bmm(weights.unsqueeze(1), x).squeeze(1)
+
+
+class OligoStyleSequenceEncoder(nn.Module):
+    def __init__(
+        self,
+        vocab_size: int,
+        max_len: int,
+        d_model: int,
+        conv_channels: int,
+        lstm_hidden: int,
+        n_heads: int,
+        n_layers: int,
+        dropout: float,
+    ) -> None:
+        super().__init__()
+        self.max_len = max_len
+        self.token_emb = nn.Embedding(vocab_size, d_model, padding_idx=0)
+        self.pos_emb = nn.Embedding(max_len, d_model)
+        self.conv3 = nn.Conv1d(vocab_size, conv_channels // 2, kernel_size=3, padding=1)
+        self.conv5 = nn.Conv1d(vocab_size, conv_channels // 2, kernel_size=5, padding=2)
+        fusion_dim = d_model + conv_channels + vocab_size
+        self.input_ln = nn.LayerNorm(fusion_dim)
+        self.input_proj = nn.Linear(fusion_dim, d_model)
+        self.lstm = nn.LSTM(
+            d_model,
+            lstm_hidden,
+            num_layers=1,
+            bidirectional=True,
+            batch_first=True,
+        )
+        enc = nn.TransformerEncoderLayer(
+            d_model=lstm_hidden * 2,
+            nhead=n_heads,
+            dim_feedforward=lstm_hidden * 4,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+        )
+        self.transformer = nn.TransformerEncoder(enc, num_layers=n_layers)
+        self.dropout = nn.Dropout(dropout)
+        self.pool = AttentionPool(lstm_hidden * 2)
+        self.output_dim = lstm_hidden * 2
+
+    def forward(self, ids: torch.Tensor, pad_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        batch_size, seq_len = ids.shape
+        pos = torch.arange(seq_len, device=ids.device).unsqueeze(0).expand(batch_size, -1)
+        onehot = F.one_hot(ids, num_classes=len(RNA_TOKEN_TO_ID)).float()
+        conv_input = onehot.transpose(1, 2)
+        conv_feat = torch.cat([F.gelu(self.conv3(conv_input)), F.gelu(self.conv5(conv_input))], dim=1).transpose(1, 2)
+        token_feat = self.token_emb(ids) + self.pos_emb(pos.clamp_max(self.max_len - 1))
+        x = torch.cat([token_feat, conv_feat, onehot], dim=-1)
+        x = self.input_proj(self.input_ln(x))
+        x, _ = self.lstm(x)
+        x = self.dropout(x)
+        x = self.transformer(x, src_key_padding_mask=pad_mask)
+        pooled = self.pool(x, pad_mask)
+        return x, pooled
+
+
+class ModTokenEncoder(nn.Module):
+    def __init__(self, vocab_size: int, max_len: int, d_model: int, n_heads: int, n_layers: int, dropout: float) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, d_model, padding_idx=0)
+        self.pos_emb = nn.Embedding(max_len, d_model)
+        self.lstm = nn.LSTM(d_model, d_model // 2, batch_first=True, bidirectional=True)
+        enc = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=n_heads,
+            dim_feedforward=d_model * 4,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+        )
+        self.transformer = nn.TransformerEncoder(enc, num_layers=n_layers)
+        self.pool = AttentionPool(d_model)
+        self.dropout = nn.Dropout(dropout)
+        self.output_dim = d_model
+        self.max_len = max_len
+
+    def forward(self, ids: torch.Tensor, pad_mask: torch.Tensor | None = None) -> torch.Tensor:
+        batch_size, seq_len = ids.shape
+        pos = torch.arange(seq_len, device=ids.device).unsqueeze(0).expand(batch_size, -1)
+        x = self.emb(ids) + self.pos_emb(pos.clamp_max(self.max_len - 1))
+        x, _ = self.lstm(x)
+        x = self.dropout(x)
+        x = self.transformer(x, src_key_padding_mask=pad_mask)
+        return self.pool(x, pad_mask)
+
+
+class CrossAttentionBlock(nn.Module):
+    def __init__(self, dim: int, n_heads: int, dropout: float) -> None:
+        super().__init__()
+        self.attn = nn.MultiheadAttention(dim, n_heads, dropout=dropout, batch_first=True)
+        self.norm1 = nn.LayerNorm(dim)
+        self.ff = nn.Sequential(
+            nn.Linear(dim, dim * 4),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim * 4, dim),
+            nn.Dropout(dropout),
+        )
+        self.norm2 = nn.LayerNorm(dim)
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        key_value: torch.Tensor,
+        query_pad_mask: torch.Tensor | None = None,
+        key_pad_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        attn_out, _ = self.attn(query=query, key=key_value, value=key_value, key_padding_mask=key_pad_mask)
+        x = self.norm1(query + attn_out)
+        x = self.norm2(x + self.ff(x))
+        if query_pad_mask is not None:
+            x = x.masked_fill(query_pad_mask.unsqueeze(-1), 0.0)
+        return x
+
+
+class OligoFormerStyleRegressor(nn.Module):
+    def __init__(self, args: argparse.Namespace, mod_vocab_size: int, numeric_dim: int, rnafm_dim: int) -> None:
+        super().__init__()
+        self.sense_encoder = OligoStyleSequenceEncoder(
+            vocab_size=len(RNA_TOKEN_TO_ID),
+            max_len=args.sense_len,
+            d_model=args.seq_d_model,
+            conv_channels=args.seq_conv_channels,
+            lstm_hidden=args.seq_lstm_hidden,
+            n_heads=args.seq_n_heads,
+            n_layers=args.seq_n_layers,
+            dropout=args.dropout,
+        )
+        self.antisense_encoder = OligoStyleSequenceEncoder(
+            vocab_size=len(RNA_TOKEN_TO_ID),
+            max_len=args.antisense_len,
+            d_model=args.seq_d_model,
+            conv_channels=args.seq_conv_channels,
+            lstm_hidden=args.seq_lstm_hidden,
+            n_heads=args.seq_n_heads,
+            n_layers=args.seq_n_layers,
+            dropout=args.dropout,
+        )
+        self.target_encoder = OligoStyleSequenceEncoder(
+            vocab_size=len(RNA_TOKEN_TO_ID),
+            max_len=args.target_len,
+            d_model=args.seq_d_model,
+            conv_channels=args.seq_conv_channels,
+            lstm_hidden=args.seq_lstm_hidden,
+            n_heads=args.seq_n_heads,
+            n_layers=args.seq_n_layers,
+            dropout=args.dropout,
+        )
+        self.guide_encoder = OligoStyleSequenceEncoder(
+            vocab_size=len(RNA_TOKEN_TO_ID),
+            max_len=args.guide_len,
+            d_model=args.seq_d_model,
+            conv_channels=args.seq_conv_channels,
+            lstm_hidden=args.seq_lstm_hidden,
+            n_heads=args.seq_n_heads,
+            n_layers=args.seq_n_layers,
+            dropout=args.dropout,
+        )
+        self.mod_encoder = ModTokenEncoder(
+            vocab_size=mod_vocab_size,
+            max_len=max(args.mod_sense_len, args.mod_antisense_len),
+            d_model=args.mod_d_model,
+            n_heads=args.mod_n_heads,
+            n_layers=args.mod_n_layers,
+            dropout=args.dropout,
+        )
+        seq_dim = self.sense_encoder.output_dim
+        self.anti_to_target = CrossAttentionBlock(seq_dim, args.seq_n_heads, args.dropout)
+        self.target_to_anti = CrossAttentionBlock(seq_dim, args.seq_n_heads, args.dropout)
+        self.cross_pool = AttentionPool(seq_dim)
+        self.numeric_net = nn.Sequential(
+            nn.Linear(numeric_dim, args.numeric_hidden),
+            nn.LayerNorm(args.numeric_hidden),
+            nn.GELU(),
+            nn.Dropout(args.dropout),
+            nn.Linear(args.numeric_hidden, args.numeric_hidden),
+            nn.GELU(),
+        )
+        self.guide_fm_net = nn.Sequential(
+            nn.LayerNorm(rnafm_dim),
+            nn.Linear(rnafm_dim, args.rnafm_hidden),
+            nn.GELU(),
+            nn.Dropout(args.dropout),
+        )
+        self.target_fm_net = nn.Sequential(
+            nn.LayerNorm(rnafm_dim),
+            nn.Linear(rnafm_dim, args.rnafm_hidden),
+            nn.GELU(),
+            nn.Dropout(args.dropout),
+        )
+        fusion_dim = seq_dim * 8 + self.mod_encoder.output_dim * 2 + args.numeric_hidden + args.rnafm_hidden * 2
+        self.head = nn.Sequential(
+            nn.LayerNorm(fusion_dim),
+            nn.Linear(fusion_dim, args.head_hidden),
+            nn.GELU(),
+            nn.Dropout(args.dropout),
+            nn.Linear(args.head_hidden, args.head_hidden // 2),
+            nn.GELU(),
+            nn.Dropout(args.dropout),
+            nn.Linear(args.head_hidden // 2, 1),
+        )
+
+    def forward(
+        self,
+        sense_ids: torch.Tensor,
+        antisense_ids: torch.Tensor,
+        target_ids: torch.Tensor,
+        guide_ids: torch.Tensor,
+        mod_sense_ids: torch.Tensor,
+        mod_antisense_ids: torch.Tensor,
+        guide_fm: torch.Tensor,
+        target_fm: torch.Tensor,
+        numeric: torch.Tensor,
+    ) -> torch.Tensor:
+        sense_mask = sense_ids.eq(0)
+        antisense_mask = antisense_ids.eq(0)
+        target_mask = target_ids.eq(0)
+        guide_mask = guide_ids.eq(0)
+        mod_sense_mask = mod_sense_ids.eq(0)
+        mod_antisense_mask = mod_antisense_ids.eq(0)
+
+        sense_seq, sense_pool = self.sense_encoder(sense_ids, sense_mask)
+        antisense_seq, antisense_pool = self.antisense_encoder(antisense_ids, antisense_mask)
+        target_seq, target_pool = self.target_encoder(target_ids, target_mask)
+        guide_seq, guide_pool = self.guide_encoder(guide_ids, guide_mask)
+
+        anti_target_seq = self.anti_to_target(antisense_seq, target_seq, antisense_mask, target_mask)
+        target_anti_seq = self.target_to_anti(target_seq, antisense_seq, target_mask, antisense_mask)
+        anti_target_pool = self.cross_pool(anti_target_seq, antisense_mask)
+        target_anti_pool = self.cross_pool(target_anti_seq, target_mask)
+
+        mod_sense_pool = self.mod_encoder(mod_sense_ids, mod_sense_mask)
+        mod_antisense_pool = self.mod_encoder(mod_antisense_ids, mod_antisense_mask)
+        guide_fm_feat = self.guide_fm_net(guide_fm)
+        target_fm_feat = self.target_fm_net(target_fm)
+        numeric_feat = self.numeric_net(numeric)
+
+        fusion = torch.cat(
+            [
+                sense_pool,
+                antisense_pool,
+                target_pool,
+                guide_pool,
+                anti_target_pool,
+                target_anti_pool,
+                torch.abs(anti_target_pool - target_anti_pool),
+                anti_target_pool * target_anti_pool,
+                mod_sense_pool,
+                mod_antisense_pool,
+                guide_fm_feat,
+                target_fm_feat,
+                numeric_feat,
+            ],
+            dim=-1,
+        )
+        return self.head(fusion).squeeze(-1)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="OligoFormer-style grouped siRNA regressor")
+    parser.add_argument("--data-dir", required=True)
+    parser.add_argument("--dataset-stem", default=DATASET_STEM)
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--feature-dir", required=True)
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--folds", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--epochs", type=int, default=120)
+    parser.add_argument("--patience", type=int, default=20)
+    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--lr", type=float, default=6e-4)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--dropout", type=float, default=0.15)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--corr-loss-weight", type=float, default=0.12)
+    parser.add_argument("--use-amp", action="store_true")
+    parser.add_argument("--target-min", type=float, default=0.0)
+    parser.add_argument("--target-max", type=float, default=100.0)
+
+    parser.add_argument("--guide-len", type=int, default=19)
+    parser.add_argument("--window-flank", type=int, default=19)
+    parser.add_argument("--sense-len", type=int, default=21)
+    parser.add_argument("--antisense-len", type=int, default=24)
+    parser.add_argument("--target-len", type=int, default=57)
+    parser.add_argument("--mod-sense-len", type=int, default=32)
+    parser.add_argument("--mod-antisense-len", type=int, default=32)
+    parser.add_argument("--mod-min-freq", type=int, default=2)
+
+    parser.add_argument("--seq-d-model", type=int, default=128)
+    parser.add_argument("--seq-conv-channels", type=int, default=128)
+    parser.add_argument("--seq-lstm-hidden", type=int, default=64)
+    parser.add_argument("--seq-n-heads", type=int, default=8)
+    parser.add_argument("--seq-n-layers", type=int, default=2)
+    parser.add_argument("--mod-d-model", type=int, default=96)
+    parser.add_argument("--mod-n-heads", type=int, default=4)
+    parser.add_argument("--mod-n-layers", type=int, default=1)
+    parser.add_argument("--numeric-hidden", type=int, default=128)
+    parser.add_argument("--rnafm-hidden", type=int, default=128)
+    parser.add_argument("--head-hidden", type=int, default=512)
+
+    parser.add_argument("--debug-max-rows", type=int, default=0)
+    return parser.parse_args()
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def clean_rna(raw: object, keep_x: bool = False) -> str:
+    text = "" if pd.isna(raw) else str(raw).upper().replace("T", "U")
+    allowed = {"A", "C", "G", "U"}
+    if keep_x:
+        allowed.add("X")
+    return "".join(ch for ch in text if ch in allowed)
+
+
+def clean_dna(raw: object, keep_x: bool = False) -> str:
+    text = "" if pd.isna(raw) else str(raw).upper().replace("U", "T")
+    allowed = {"A", "C", "G", "T"}
+    if keep_x:
+        allowed.add("X")
+    return "".join(ch for ch in text if ch in allowed)
+
+
+def dna_to_rna(seq: str) -> str:
+    return seq.replace("T", "U")
+
+
+def reverse_complement_dna(seq: str) -> str:
+    return seq.translate(DNA_COMPLEMENT)[::-1]
+
+
+def reverse_complement_rna(seq: str) -> str:
+    return dna_to_rna(reverse_complement_dna(clean_dna(seq, keep_x=True)))
+
+
+def safe_float(value: object, default: float = 0.0) -> float:
+    try:
+        if pd.isna(value):
+            return float(default)
+        return float(value)
+    except Exception:
+        return float(default)
+
+
+def seq_fraction(seq: str, bases: Iterable[str]) -> float:
+    if not seq:
+        return 0.0
+    base_set = set(bases)
+    return float(sum(ch in base_set for ch in seq)) / float(len(seq))
+
+
+def longest_run(seq: str, base: str) -> int:
+    best = 0
+    cur = 0
+    for ch in seq:
+        if ch == base:
+            cur += 1
+            best = max(best, cur)
+        else:
+            cur = 0
+    return best
+
+
+def dinuc_stability(seq: str) -> float:
+    if len(seq) < 2:
+        return 0.0
+    vals = [DINUC_STABILITY.get(seq[i : i + 2], -1.5) for i in range(len(seq) - 1)]
+    return float(np.mean(vals))
+
+
+def seed_gc(seq: str, start: int, end: int) -> float:
+    if len(seq) < end:
+        return 0.0
+    return seq_fraction(seq[start:end], "GC")
+
+
+def calculate_dgh(seq: str) -> tuple[float, float]:
+    dg_all = DELTA_G["init"]
+    dg_all += (seq[0] + seq[-1]).count("A") * DELTA_G["endAU"]
+    dg_all += (seq[0] + seq[-1]).count("U") * DELTA_G["endAU"]
+    dg_all += DELTA_G["sym"] if reverse_complement_rna(seq) == seq else 0.0
+    dh_all = DELTA_H["init"]
+    dh_all += (seq[0] + seq[-1]).count("A") * DELTA_H["endAU"]
+    dh_all += (seq[0] + seq[-1]).count("U") * DELTA_H["endAU"]
+    dh_all += DELTA_H["sym"] if reverse_complement_rna(seq) == seq else 0.0
+    for i in range(len(seq) - 1):
+        pair = seq[i : i + 2]
+        dg_all += DELTA_G[pair]
+        dh_all += DELTA_H[pair]
+    return dg_all, dh_all
+
+
+def calculate_end_diff(seq: str) -> float:
+    left = seq[:2]
+    right = seq[-2:]
+    count = 0
+    if left in {"AC", "AG", "UC", "UG"}:
+        count += 1
+    elif left in {"GA", "GU", "CA", "CU"}:
+        count -= 1
+    if right in {"AC", "AG", "UC", "UG"}:
+        count += 1
+    elif right in {"GA", "GU", "CA", "CU"}:
+        count -= 1
+    return float(DELTA_G[left] - DELTA_G[right] + count * 0.45)
+
+
+def oligoformer_td_vector(seq: str) -> Dict[str, float]:
+    seq = pad_or_crop_center(clean_rna(seq), 19, pad_char="U")
+    dinucs = [seq[i : i + 2] for i in range(len(seq) - 1)]
+    dg_all, dh_all = calculate_dgh(seq)
+    return {
+        "td_ends": calculate_end_diff(seq),
+        "td_DG_1": DELTA_G[seq[0:2]],
+        "td_DH_1": DELTA_H[seq[0:2]],
+        "td_U_1": float(seq[0] == "U"),
+        "td_G_1": float(seq[0] == "G"),
+        "td_DH_all": dh_all,
+        "td_U_all": seq.count("U") / 19.0,
+        "td_UU_1": float(seq[0:2] == "UU"),
+        "td_G_all": seq.count("G") / 19.0,
+        "td_GG_1": float(seq[0:2] == "GG"),
+        "td_GC_1": float(seq[0:2] == "GC"),
+        "td_GG_all": dinucs.count("GG") / 18.0,
+        "td_DG_2": DELTA_G[seq[1:3]],
+        "td_UA_all": dinucs.count("UA") / 18.0,
+        "td_U_2": float(seq[1] == "U"),
+        "td_C_1": float(seq[0] == "C"),
+        "td_CC_all": dinucs.count("CC") / 18.0,
+        "td_DG_18": DELTA_G[seq[17:19]],
+        "td_CC_1": float(seq[0:2] == "CC"),
+        "td_GC_all": dinucs.count("GC") / 18.0,
+        "td_CG_1": float(seq[0:2] == "CG"),
+        "td_DG_13": DELTA_G[seq[12:14]],
+        "td_UU_all": dinucs.count("UU") / 18.0,
+        "td_A_19": float(seq[18] == "A"),
+    }
+
+
+def pad_or_crop_center(seq: str, length: int, pad_char: str = "X") -> str:
+    seq = seq or ""
+    if len(seq) == length:
+        return seq
+    if len(seq) > length:
+        start = max(0, (len(seq) - length) // 2)
+        return seq[start : start + length]
+    pad_total = length - len(seq)
+    left = pad_total // 2
+    right = pad_total - left
+    return pad_char * left + seq + pad_char * right
+
+
+def encode_rna(seq: str, max_len: int) -> np.ndarray:
+    seq = pad_or_crop_center(clean_rna(seq, keep_x=True), max_len, pad_char="X")
+    ids = [RNA_TOKEN_TO_ID.get(ch, RNA_TOKEN_TO_ID["X"]) for ch in seq]
+    return np.asarray(ids, dtype=np.int64)
+
+
+def encode_mod_tokens(tokens: Sequence[str], vocab: Dict[str, int], max_len: int) -> np.ndarray:
+    tokens = list(tokens[:max_len])
+    ids = [vocab.get(tok, vocab[UNK_TOKEN]) for tok in tokens]
+    if len(ids) < max_len:
+        ids.extend([0] * (max_len - len(ids)))
+    return np.asarray(ids, dtype=np.int64)
+
+
+def mod_tokens(raw: object) -> List[str]:
+    if pd.isna(raw):
+        return []
+    return [tok for tok in str(raw).split() if tok]
+
+
+def count_special_mods(tokens: List[str]) -> int:
+    canonical = {"a", "c", "g", "u", "A", "C", "G", "U"}
+    return sum(tok not in canonical for tok in tokens)
+
+
+def locate_target_window(
+    sense_seq: str,
+    antisense_seq: str,
+    target_seq: str,
+    guide_len: int,
+    flank: int,
+    min_match: int = 12,
+) -> tuple[str, str, Dict[str, float]]:
+    target_dna = clean_dna(target_seq)
+    target_len = guide_len + flank * 2
+    if not target_dna:
+        return "X" * target_len, "X" * guide_len, {"window_found": 0.0, "window_match_len": 0.0, "window_start_rel": 0.0}
+
+    candidates: List[str] = []
+    sense_dna = clean_dna(sense_seq)
+    anti_rc_dna = reverse_complement_dna(clean_dna(antisense_seq))
+    for seed in [sense_dna, anti_rc_dna]:
+        if not seed:
+            continue
+        variants = [
+            seed,
+            seed[1:],
+            seed[:-1],
+            seed[1:-1],
+            seed[2:],
+            seed[:-2],
+            seed[2:-2],
+        ]
+        for variant in variants:
+            if len(variant) >= min_match and variant not in candidates:
+                candidates.append(variant)
+
+    candidates.sort(key=len, reverse=True)
+    for cand in candidates:
+        idx = target_dna.find(cand)
+        if idx < 0:
+            continue
+        if len(cand) >= guide_len:
+            core_start = idx + max(0, (len(cand) - guide_len) // 2)
+        else:
+            core_start = idx
+        core_end = min(core_start + guide_len, len(target_dna))
+        core = target_dna[core_start:core_end]
+        if len(core) < guide_len:
+            core = core + ("X" * (guide_len - len(core)))
+        start = core_start - flank
+        end = core_start + guide_len + flank
+        left_pad = max(0, -start)
+        right_pad = max(0, end - len(target_dna))
+        body = target_dna[max(start, 0) : min(end, len(target_dna))]
+        window = ("X" * left_pad) + body + ("X" * right_pad)
+        window = pad_or_crop_center(window, target_len, pad_char="X")
+        meta = {
+            "window_found": 1.0,
+            "window_match_len": float(len(cand)),
+            "window_start_rel": float(core_start) / float(max(len(target_dna), 1)),
+        }
+        return dna_to_rna(window), reverse_complement_rna(dna_to_rna(core)), meta
+
+    return "X" * target_len, pad_or_crop_center(clean_rna(antisense_seq), guide_len, pad_char="X"), {
+        "window_found": 0.0,
+        "window_match_len": 0.0,
+        "window_start_rel": 0.0,
+    }
+
+
+def build_numeric_features(
+    row: pd.Series,
+    sense: str,
+    antisense: str,
+    target_window: str,
+    guide_seq: str,
+    window_meta: Dict[str, float],
+) -> Dict[str, float]:
+    mod_sense = mod_tokens(row["modified_siRNA_sense_seq_list"])
+    mod_anti = mod_tokens(row["modified_siRNA_antisense_seq_list"])
+    combined_mod = mod_sense + mod_anti
+    feats = {
+        "sense_len": float(len(sense)),
+        "antisense_len": float(len(antisense)),
+        "target_window_len": float(len(target_window)),
+        "guide_gc": seq_fraction(guide_seq, "GC"),
+        "guide_au": seq_fraction(guide_seq, "AU"),
+        "sense_gc": seq_fraction(sense, "GC"),
+        "antisense_gc": seq_fraction(antisense, "GC"),
+        "window_gc": seq_fraction(target_window, "GC"),
+        "window_au": seq_fraction(target_window, "AU"),
+        "sense_seed_gc": seed_gc(sense, 1, 8),
+        "antisense_seed_gc": seed_gc(antisense, 1, 8),
+        "guide_seed_gc": seed_gc(guide_seq, 1, 8),
+        "sense_stability": dinuc_stability(sense),
+        "antisense_stability": dinuc_stability(antisense),
+        "guide_stability": dinuc_stability(guide_seq),
+        "sense_left_au": 1.0 if sense[:1] in {"A", "U"} else 0.0,
+        "sense_right_au": 1.0 if sense[-1:] in {"A", "U"} else 0.0,
+        "antisense_left_au": 1.0 if antisense[:1] in {"A", "U"} else 0.0,
+        "antisense_right_au": 1.0 if antisense[-1:] in {"A", "U"} else 0.0,
+        "guide_left_au": 1.0 if guide_seq[:1] in {"A", "U"} else 0.0,
+        "guide_right_au": 1.0 if guide_seq[-1:] in {"A", "U"} else 0.0,
+        "guide_run_a": float(longest_run(guide_seq, "A")),
+        "guide_run_c": float(longest_run(guide_seq, "C")),
+        "guide_run_g": float(longest_run(guide_seq, "G")),
+        "guide_run_u": float(longest_run(guide_seq, "U")),
+        "mod_sense_token_count": float(len(mod_sense)),
+        "mod_antisense_token_count": float(len(mod_anti)),
+        "mod_sense_special_count": float(count_special_mods(mod_sense)),
+        "mod_antisense_special_count": float(count_special_mods(mod_anti)),
+        "log_concentration": math.log1p(max(safe_float(row["siRNA_concentration"], 0.0), 0.0)),
+        "duration_h": safe_float(row["Duration_after_transfection_h"], 24.0),
+        "dose_x_time": math.log1p(max(safe_float(row["siRNA_concentration"], 0.0), 0.0))
+        * safe_float(row["Duration_after_transfection_h"], 24.0),
+    }
+    feats.update(window_meta)
+    td_vec = oligoformer_td_vector(guide_seq)
+    feats.update(td_vec)
+    token_counter = {tok: 0.0 for tok in MOD_COUNT_TOKENS}
+    for tok in combined_mod:
+        if tok in token_counter:
+            token_counter[tok] += 1.0
+    for tok, count in token_counter.items():
+        feats[f"modtok_{tok}"] = count
+    return feats
+
+
+def build_raw_batch(df: pd.DataFrame, args: argparse.Namespace) -> RawBatch:
+    sense_seqs: List[str] = []
+    antisense_seqs: List[str] = []
+    target_windows: List[str] = []
+    guide_seqs: List[str] = []
+    mod_sense_tokens: List[List[str]] = []
+    mod_antisense_tokens: List[List[str]] = []
+    numeric_rows: List[Dict[str, float]] = []
+
+    for _, row in df.iterrows():
+        sense = clean_rna(row["siRNA_sense_seq"])
+        antisense = clean_rna(row["siRNA_antisense_seq"])
+        target_window, guide_seq, window_meta = locate_target_window(
+            sense,
+            antisense,
+            row["gene_target_seq"],
+            guide_len=args.guide_len,
+            flank=args.window_flank,
+        )
+        ms = mod_tokens(row["modified_siRNA_sense_seq_list"])
+        ma = mod_tokens(row["modified_siRNA_antisense_seq_list"])
+        numeric_rows.append(build_numeric_features(row, sense, antisense, target_window, guide_seq, window_meta))
+        sense_seqs.append(sense)
+        antisense_seqs.append(antisense)
+        target_windows.append(target_window)
+        guide_seqs.append(guide_seq)
+        mod_sense_tokens.append(ms)
+        mod_antisense_tokens.append(ma)
+
+    categoricals = df[CAT_COLS].copy()
+    for col in CAT_COLS:
+        categoricals[col] = categoricals[col].fillna("__NA__").astype(str)
+
+    return RawBatch(
+        frame=df.reset_index(drop=True),
+        numeric=pd.DataFrame(numeric_rows).fillna(0.0),
+        categoricals=categoricals.reset_index(drop=True),
+        ids=df[ID_COL].to_numpy(),
+        y=df[TARGET_COL].to_numpy(dtype=np.float32),
+        groups=df[GROUP_COL].astype(str).to_numpy(),
+        sense_seqs=sense_seqs,
+        antisense_seqs=antisense_seqs,
+        target_windows=target_windows,
+        guide_seqs=guide_seqs,
+        mod_sense_tokens=mod_sense_tokens,
+        mod_antisense_tokens=mod_antisense_tokens,
+    )
+
+
+def slice_raw(raw: RawBatch, idx: np.ndarray) -> RawBatch:
+    idx_list = idx.tolist()
+    return RawBatch(
+        frame=raw.frame.iloc[idx].reset_index(drop=True),
+        numeric=raw.numeric.iloc[idx].reset_index(drop=True),
+        categoricals=raw.categoricals.iloc[idx].reset_index(drop=True),
+        ids=raw.ids[idx],
+        y=raw.y[idx],
+        groups=raw.groups[idx],
+        sense_seqs=[raw.sense_seqs[i] for i in idx_list],
+        antisense_seqs=[raw.antisense_seqs[i] for i in idx_list],
+        target_windows=[raw.target_windows[i] for i in idx_list],
+        guide_seqs=[raw.guide_seqs[i] for i in idx_list],
+        mod_sense_tokens=[raw.mod_sense_tokens[i] for i in idx_list],
+        mod_antisense_tokens=[raw.mod_antisense_tokens[i] for i in idx_list],
+    )
+
+
+def read_split(data_dir: Path, dataset_stem: str, split: str) -> pd.DataFrame:
+    path = data_dir / f"{dataset_stem}.{split}.csv"
+    if not path.exists():
+        raise FileNotFoundError(f"missing split file: {path}")
+    return pd.read_csv(path)
+
+
+def load_npz_feature(path: Path, ids_ref: np.ndarray) -> np.ndarray:
+    if not path.exists():
+        raise FileNotFoundError(
+            f"missing RNA-FM feature file: {path}\n"
+            f"Please run: bash /data/design/siRNA/siRNA_score_system_huge/rebuild_oligoformer_style_v1/run_prepare_rnafm_features.sh"
+        )
+    with np.load(path, allow_pickle=True) as data:
+        ids = data["ids"]
+        if ids.dtype == object:
+            ids = ids.astype(str)
+        embeddings = data["embeddings"].astype(np.float32, copy=False)
+
+    if len(ids) == len(ids_ref) and np.array_equal(ids, ids_ref):
+        return np.nan_to_num(embeddings, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+
+    mapper = {k: i for i, k in enumerate(ids.tolist())}
+    out = np.empty((len(ids_ref), embeddings.shape[1]), dtype=np.float32)
+    missing = 0
+    for i, ref_id in enumerate(ids_ref):
+        idx = mapper.get(ref_id)
+        if idx is None:
+            out[i] = 0.0
+            missing += 1
+        else:
+            out[i] = embeddings[idx]
+    if missing > 0:
+        raise ValueError(f"RNA-FM feature alignment failed for {path}, missing rows={missing}")
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+
+
+def load_split_rnafm(feature_dir: Path, dataset_stem: str, split: str, ids_ref: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    stem = f"{dataset_stem}.{split}.oligoformer_inputs"
+    guide_path = feature_dir / f"{stem}.guide_seq.rnafm_oligo.npz"
+    target_path = feature_dir / f"{stem}.target_window.rnafm_oligo.npz"
+    return load_npz_feature(guide_path, ids_ref), load_npz_feature(target_path, ids_ref)
+
+
+def reduce_df_for_debug(df: pd.DataFrame, max_rows: int, min_groups: int, seed: int) -> pd.DataFrame:
+    if max_rows <= 0 or len(df) <= max_rows:
+        return df.copy()
+    rng = random.Random(seed)
+    groups = df[GROUP_COL].astype(str)
+    unique_groups = groups.drop_duplicates().tolist()
+    rng.shuffle(unique_groups)
+    picked: List[str] = []
+    rows = 0
+    for group in unique_groups:
+        cnt = int((groups == group).sum())
+        picked.append(group)
+        rows += cnt
+        if rows >= max_rows and len(picked) >= min_groups:
+            break
+    return df.loc[groups.isin(picked)].copy().reset_index(drop=True)
+
+
+def pearson_corr(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    t = y_true - y_true.mean()
+    p = y_pred - y_pred.mean()
+    denom = math.sqrt(float((t * t).sum() * (p * p).sum()))
+    if denom <= 1e-12:
+        return 0.0
+    return float((t * p).sum() / denom)
+
+
+def spearman_corr(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    rt = pd.Series(y_true).rank(method="average").to_numpy()
+    rp = pd.Series(y_pred).rank(method="average").to_numpy()
+    return pearson_corr(rt, rp)
+
+
+def roc_auc_binary(y_true: np.ndarray, y_pred: np.ndarray, threshold: float) -> float:
+    binary = (y_true < threshold).astype(np.float64)
+    n_pos = int(binary.sum())
+    n_neg = len(binary) - n_pos
+    if n_pos < 2 or n_neg < 2:
+        return float("nan")
+    score = (-y_pred).astype(np.float64)
+    order = np.argsort(score)
+    binary_sorted = binary[order]
+    ranks = np.arange(1, len(binary) + 1, dtype=np.float64)
+    pos_rank_sum = float(ranks[binary_sorted == 1].sum())
+    return (pos_rank_sum - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
+
+
+def precision_at_k(y_true: np.ndarray, y_pred: np.ndarray, threshold: float, frac: float) -> float:
+    k = max(1, int(len(y_true) * frac))
+    top_idx = np.argsort(y_pred)[:k]
+    return float((y_true[top_idx] < threshold).sum()) / float(k)
+
+
+def regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
+    err = y_pred - y_true
+    mae = float(np.mean(np.abs(err)))
+    rmse = float(np.sqrt(np.mean(err * err)))
+    ss_res = float((err * err).sum())
+    ss_tot = float(((y_true - y_true.mean()) ** 2).sum())
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-8 else float("nan")
+    return {
+        "mae": mae,
+        "rmse": rmse,
+        "r2": r2,
+        "pearson": pearson_corr(y_true, y_pred),
+        "spearman": spearman_corr(y_true, y_pred),
+        "auc_30": roc_auc_binary(y_true, y_pred, threshold=30.0),
+        "auc_50": roc_auc_binary(y_true, y_pred, threshold=50.0),
+        "prec_at_10pct": precision_at_k(y_true, y_pred, threshold=30.0, frac=0.10),
+    }
+
+
+def corr_loss(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    pred_c = pred - pred.mean()
+    target_c = target - target.mean()
+    denom = torch.sqrt((pred_c.square().sum() * target_c.square().sum()).clamp_min(eps))
+    corr = (pred_c * target_c).sum() / denom
+    return 1.0 - corr
+
+
+def build_loader(
+    batch: ProcessedBatch,
+    indices: np.ndarray,
+    batch_size: int,
+    shuffle: bool,
+    num_workers: int,
+    pin_memory: bool,
+    y_override: np.ndarray | None = None,
+) -> DataLoader:
+    y = batch.y[indices] if y_override is None else y_override
+    ds = TensorDataset(
+        torch.from_numpy(batch.sense_ids[indices]),
+        torch.from_numpy(batch.antisense_ids[indices]),
+        torch.from_numpy(batch.target_ids[indices]),
+        torch.from_numpy(batch.guide_ids[indices]),
+        torch.from_numpy(batch.mod_sense_ids[indices]),
+        torch.from_numpy(batch.mod_antisense_ids[indices]),
+        torch.from_numpy(batch.guide_fm[indices]),
+        torch.from_numpy(batch.target_fm[indices]),
+        torch.from_numpy(batch.numeric[indices]),
+        torch.from_numpy(y.astype(np.float32)),
+    )
+    return DataLoader(
+        ds,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        drop_last=False,
+    )
+
+
+def predict(model: nn.Module, loader: DataLoader, device: torch.device) -> np.ndarray:
+    model.eval()
+    out: List[np.ndarray] = []
+    with torch.no_grad():
+        for sense, anti, target, guide, mod_s, mod_a, guide_fm, target_fm, numeric, _ in loader:
+            pred = model(
+                sense.to(device),
+                anti.to(device),
+                target.to(device),
+                guide.to(device),
+                mod_s.to(device),
+                mod_a.to(device),
+                guide_fm.to(device),
+                target_fm.to(device),
+                numeric.to(device),
+            )
+            out.append(pred.detach().cpu().numpy())
+    return np.concatenate(out, axis=0).astype(np.float32, copy=False)
+
+
+def train_fold(
+    train_batch: ProcessedBatch,
+    valid_batch: ProcessedBatch,
+    args: argparse.Namespace,
+    device: torch.device,
+    mod_vocab_size: int,
+    numeric_dim: int,
+    seed: int,
+) -> tuple[nn.Module, Dict[str, float], int]:
+    set_seed(seed)
+    use_amp = bool(args.use_amp and device.type == "cuda")
+    pin_memory = device.type == "cuda"
+
+    y_mean = float(train_batch.y.mean())
+    y_std = float(train_batch.y.std())
+    if y_std < 1e-6:
+        y_std = 1.0
+    train_y_n = ((train_batch.y - y_mean) / y_std).astype(np.float32)
+    valid_y_n = ((valid_batch.y - y_mean) / y_std).astype(np.float32)
+
+    train_loader = build_loader(
+        train_batch,
+        np.arange(len(train_batch.ids)),
+        args.batch_size,
+        True,
+        args.num_workers,
+        pin_memory,
+        y_override=train_y_n,
+    )
+    valid_loader = build_loader(
+        valid_batch,
+        np.arange(len(valid_batch.ids)),
+        args.batch_size,
+        False,
+        args.num_workers,
+        pin_memory,
+        y_override=valid_y_n,
+    )
+
+    model = OligoFormerStyleRegressor(
+        args=args,
+        mod_vocab_size=mod_vocab_size,
+        numeric_dim=numeric_dim,
+        rnafm_dim=int(train_batch.guide_fm.shape[1]),
+    ).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * 0.1)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if hasattr(torch, "amp") else torch.cuda.amp.GradScaler(enabled=use_amp)
+    huber = nn.HuberLoss(delta=1.0)
+
+    best_state = None
+    best_metrics: Dict[str, float] = {}
+    best_epoch = 0
+    best_score = float("-inf")
+    stale = 0
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        for sense, anti, target, guide, mod_s, mod_a, guide_fm, target_fm, numeric, y in train_loader:
+            sense = sense.to(device)
+            anti = anti.to(device)
+            target = target.to(device)
+            guide = guide.to(device)
+            mod_s = mod_s.to(device)
+            mod_a = mod_a.to(device)
+            guide_fm = guide_fm.to(device)
+            target_fm = target_fm.to(device)
+            numeric = numeric.to(device)
+            y = y.to(device)
+
+            optimizer.zero_grad(set_to_none=True)
+            autocast = torch.amp.autocast(device_type="cuda", enabled=use_amp) if hasattr(torch, "amp") else torch.cuda.amp.autocast(enabled=use_amp)
+            with autocast:
+                pred = model(sense, anti, target, guide, mod_s, mod_a, guide_fm, target_fm, numeric)
+                loss = huber(pred, y) + args.corr_loss_weight * corr_loss(pred, y)
+            if use_amp:
+                scaler.scale(loss).backward()
+                if args.grad_clip > 0:
+                    scaler.unscale_(optimizer)
+                    nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                if args.grad_clip > 0:
+                    nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                optimizer.step()
+
+        scheduler.step()
+
+        valid_pred_n = predict(model, valid_loader, device)
+        valid_pred = np.clip(valid_pred_n * y_std + y_mean, args.target_min, args.target_max)
+        metrics = regression_metrics(valid_batch.y, valid_pred)
+        score = metrics["spearman"]
+        if score > best_score + 1e-4:
+            best_score = score
+            best_metrics = metrics
+            best_epoch = epoch
+            best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+            stale = 0
+        else:
+            stale += 1
+        if stale >= args.patience:
+            break
+
+    if best_state is None:
+        raise RuntimeError("training failed to produce a checkpoint")
+    model.load_state_dict(best_state)
+    return model, best_metrics, best_epoch
+
+
+def save_pickle(path: Path, payload: object) -> None:
+    with path.open("wb") as f:
+        pickle.dump(payload, f)
+
+
+def main() -> None:
+    args = parse_args()
+    set_seed(args.seed)
+    torch.set_float32_matmul_precision("high")
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    data_dir = Path(args.data_dir)
+    out_dir = Path(args.output_dir)
+    feature_dir = Path(args.feature_dir)
+    model_dir = out_dir / "models"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        print("[warn] cuda unavailable, fallback to cpu")
+        device = torch.device("cpu")
+    else:
+        device = torch.device(args.device)
+
+    train_df = read_split(data_dir, args.dataset_stem, "train")
+    val_df = read_split(data_dir, args.dataset_stem, "val")
+    test_df = read_split(data_dir, args.dataset_stem, "test")
+
+    if args.debug_max_rows > 0:
+        train_df = reduce_df_for_debug(train_df, args.debug_max_rows, args.folds, args.seed)
+        val_df = reduce_df_for_debug(val_df, args.debug_max_rows, min(args.folds, 2), args.seed + 1)
+        test_df = reduce_df_for_debug(test_df, args.debug_max_rows, min(args.folds, 2), args.seed + 2)
+
+    train_raw = build_raw_batch(train_df, args)
+    val_raw = build_raw_batch(val_df, args)
+    test_raw = build_raw_batch(test_df, args)
+    train_guide_fm, train_target_fm = load_split_rnafm(feature_dir, args.dataset_stem, "train", train_raw.ids)
+    val_guide_fm, val_target_fm = load_split_rnafm(feature_dir, args.dataset_stem, "val", val_raw.ids)
+    test_guide_fm, test_target_fm = load_split_rnafm(feature_dir, args.dataset_stem, "test", test_raw.ids)
+
+    group_kfold = GroupKFold(n_splits=args.folds)
+    splits = list(group_kfold.split(train_raw.ids, groups=train_raw.groups))
+
+    oof_pred = np.zeros(len(train_raw.ids), dtype=np.float32)
+    val_pred_sum = np.zeros(len(val_raw.ids), dtype=np.float32)
+    test_pred_sum = np.zeros(len(test_raw.ids), dtype=np.float32)
+    fold_summaries: List[Dict[str, float | int]] = []
+
+    for fold_idx, (tr_idx, va_idx) in enumerate(splits, start=1):
+        print(f"\n===== Fold {fold_idx}/{args.folds} =====")
+        fold_seed = args.seed + 97 * fold_idx
+        tr_raw = slice_raw(train_raw, tr_idx)
+        va_raw = slice_raw(train_raw, va_idx)
+        tr_guide_fm = train_guide_fm[tr_idx]
+        tr_target_fm = train_target_fm[tr_idx]
+        va_guide_fm = train_guide_fm[va_idx]
+        va_target_fm = train_target_fm[va_idx]
+
+        preprocessor = FoldPreprocessor(args).fit(tr_raw)
+        tr_batch = preprocessor.transform(tr_raw, tr_guide_fm, tr_target_fm)
+        va_batch = preprocessor.transform(va_raw, va_guide_fm, va_target_fm)
+        val_batch = preprocessor.transform(val_raw, val_guide_fm, val_target_fm)
+        test_batch = preprocessor.transform(test_raw, test_guide_fm, test_target_fm)
+
+        model, cv_metrics, best_epoch = train_fold(
+            train_batch=tr_batch,
+            valid_batch=va_batch,
+            args=args,
+            device=device,
+            mod_vocab_size=len(preprocessor.mod_vocab),
+            numeric_dim=tr_batch.numeric.shape[1],
+            seed=fold_seed,
+        )
+
+        pin_memory = device.type == "cuda"
+        y_mean = float(tr_batch.y.mean())
+        y_std = float(tr_batch.y.std())
+        if y_std < 1e-6:
+            y_std = 1.0
+
+        va_loader = build_loader(va_batch, np.arange(len(va_batch.ids)), args.batch_size, False, args.num_workers, pin_memory)
+        val_loader = build_loader(val_batch, np.arange(len(val_batch.ids)), args.batch_size, False, args.num_workers, pin_memory)
+        test_loader = build_loader(test_batch, np.arange(len(test_batch.ids)), args.batch_size, False, args.num_workers, pin_memory)
+
+        va_pred = np.clip(predict(model, va_loader, device) * y_std + y_mean, args.target_min, args.target_max)
+        val_pred = np.clip(predict(model, val_loader, device) * y_std + y_mean, args.target_min, args.target_max)
+        test_pred = np.clip(predict(model, test_loader, device) * y_std + y_mean, args.target_min, args.target_max)
+
+        oof_pred[va_idx] = va_pred
+        val_pred_sum += val_pred
+        test_pred_sum += test_pred
+
+        save_pickle(
+            model_dir / f"fold_{fold_idx}.pkl",
+            {
+                "args": vars(args),
+                "preprocessor": preprocessor,
+                "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                "target_mean": y_mean,
+                "target_std": y_std,
+                "numeric_dim": int(tr_batch.numeric.shape[1]),
+                "mod_vocab_size": len(preprocessor.mod_vocab),
+                "rnafm_dim": int(tr_batch.guide_fm.shape[1]),
+                "fold": fold_idx,
+            },
+        )
+
+        fold_summary = {
+            "fold": fold_idx,
+            "best_epoch": best_epoch,
+            "train_rows": int(len(tr_idx)),
+            "valid_rows": int(len(va_idx)),
+        }
+        fold_summary.update(cv_metrics)
+        fold_summaries.append(fold_summary)
+        print(
+            "fold metrics:",
+            json.dumps(
+                {
+                    "spearman": round(cv_metrics["spearman"], 4),
+                    "rmse": round(cv_metrics["rmse"], 4),
+                    "mae": round(cv_metrics["mae"], 4),
+                }
+            ),
+        )
+
+    val_pred = val_pred_sum / float(args.folds)
+    test_pred = test_pred_sum / float(args.folds)
+
+    metrics = {
+        "oof": regression_metrics(train_raw.y, oof_pred),
+        "val": regression_metrics(val_raw.y, val_pred),
+        "test": regression_metrics(test_raw.y, test_pred),
+    }
+    diagnostics = {
+        "train_rows": int(len(train_raw.ids)),
+        "val_rows": int(len(val_raw.ids)),
+        "test_rows": int(len(test_raw.ids)),
+        "train_groups": int(pd.Series(train_raw.groups).nunique()),
+        "val_groups": int(pd.Series(val_raw.groups).nunique()),
+        "test_groups": int(pd.Series(test_raw.groups).nunique()),
+        "group_overlap_train_val": int(len(set(train_raw.groups) & set(val_raw.groups))),
+        "group_overlap_train_test": int(len(set(train_raw.groups) & set(test_raw.groups))),
+        "group_overlap_val_test": int(len(set(val_raw.groups) & set(test_raw.groups))),
+    }
+    payload = {"config": vars(args), "folds": fold_summaries, "metrics": metrics, "diagnostics": diagnostics}
+    (out_dir / "metrics.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    pd.DataFrame(
+        {ID_COL: train_raw.ids, GROUP_COL: train_raw.groups, TARGET_COL: train_raw.y, "prediction": oof_pred}
+    ).to_csv(out_dir / "train_oof_predictions.csv", index=False)
+    pd.DataFrame(
+        {ID_COL: val_raw.ids, GROUP_COL: val_raw.groups, TARGET_COL: val_raw.y, "prediction": val_pred}
+    ).to_csv(out_dir / "val_ensemble_predictions.csv", index=False)
+    pd.DataFrame(
+        {ID_COL: test_raw.ids, GROUP_COL: test_raw.groups, TARGET_COL: test_raw.y, "prediction": test_pred}
+    ).to_csv(out_dir / "test_ensemble_predictions.csv", index=False)
+
+    print("\n===== Final Metrics =====")
+    for split_name in ["oof", "val", "test"]:
+        split_metrics = metrics[split_name]
+        print(
+            split_name,
+            json.dumps(
+                {
+                    "spearman": round(split_metrics["spearman"], 4),
+                    "rmse": round(split_metrics["rmse"], 4),
+                    "mae": round(split_metrics["mae"], 4),
+                    "auc_30": round(split_metrics["auc_30"], 4),
+                }
+            ),
+        )
+
+
+if __name__ == "__main__":
+    main()
